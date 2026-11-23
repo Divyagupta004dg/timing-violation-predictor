@@ -11,3 +11,5 @@ reports/*.log
 reports/user_*_netlist.v
 reports/synth_*_temp.log
 *.save
+dataset_engine/benchmarks/
+dataset_engine/benchmarks_clean/
