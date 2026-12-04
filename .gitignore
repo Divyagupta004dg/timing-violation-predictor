@@ -13,3 +13,6 @@ reports/synth_*_temp.log
 *.save
 dataset_engine/benchmarks/
 dataset_engine/benchmarks_clean/
+reports/
+ml/live_*_sweep.png
+temp.v
