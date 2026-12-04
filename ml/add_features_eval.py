@@ -4,7 +4,7 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score
 
-df = pd.read_csv("dataset_engine/timing_dataset_v2.csv")
+df = pd.read_csv("archive/old_data/timing_dataset_v2.csv")
 feat = {}
 for d in df["design"].unique():
     t = open(f"reports/{d}_netlist.v").read()
