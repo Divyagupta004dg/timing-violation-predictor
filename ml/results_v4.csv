@@ -1,0 +1,19 @@
+inputs,model,accuracy,f1,recall_violated
+1 clock only,LogReg,0.767,0.777,0.842
+1 clock only,RF,0.775,0.768,0.775
+1 clock only,XGBoost,0.775,0.768,0.775
+2 + I/O delays,LogReg,0.762,0.774,0.847
+2 + I/O delays,RF,0.776,0.766,0.759
+2 + I/O delays,XGBoost,0.776,0.766,0.759
+"3 + size (cells, area)",LogReg,0.799,0.806,0.869
+"3 + size (cells, area)",RF,0.824,0.815,0.801
+"3 + size (cells, area)",XGBoost,0.816,0.804,0.784
+"4 + shape (ff, comb, ratio)",LogReg,0.816,0.818,0.861
+"4 + shape (ff, comb, ratio)",RF,0.846,0.84,0.836
+"4 + shape (ff, comb, ratio)",XGBoost,0.856,0.85,0.843
+"5 + depth, fan-out",LogReg,0.868,0.866,0.885
+"5 + depth, fan-out",RF,0.88,0.874,0.86
+"5 + depth, fan-out",XGBoost,0.881,0.875,0.863
+"6 + corner (temp, V)",LogReg,0.898,0.895,0.9
+"6 + corner (temp, V)",RF,0.941,0.94,0.942
+"6 + corner (temp, V)",XGBoost,0.949,0.948,0.951
