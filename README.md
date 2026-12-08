@@ -1,86 +1,97 @@
-# ML-Based Setup Timing Violation Predictor
+# PreSTA: Early Setup-Timing Prediction for RTL
 
-Predicts setup timing violations in RTL designs using Static Timing Analysis features and Machine Learning — before full placement & routing.
+PreSTA tells you, right after synthesis (or even before it), whether a Verilog design will meet
+**setup timing** at a chosen clock, in which **corner**, which **paths** fail and why, and what the
+**safe clock** is. It uses ML models trained on 20,016 OpenSTA runs, and always shows the real STA
+result next to the ML guess, so the final answer is never wrong.
 
-## Problem Statement
+Open tools only: **Yosys**, **OpenSTA**, **Sky130 (sky130_fd_sc_hd)**, Python (scikit-learn, XGBoost), Streamlit.
 
-Timing closure is one of the biggest bottlenecks in VLSI physical design. Engineers typically only know whether a design meets timing after full P&R, which takes hours. This tool predicts setup timing violation risk right after synthesis, using ML trained on real STA data.
+## Results (all design-wise: test designs are never seen in training)
 
-## Flow
+| Test | Result |
+|---|---|
+| 5-fold design-wise CV, 139 designs, 3 corners (XGBoost) | **94.9 % accuracy**, recall 95.1 % (98 % with the recall-first cut-off) |
+| Real IP the model never saw (all OpenCores held out) | **90.4 %** |
+| Before synthesis (RTL-level features only) | **91.7 %** (netlist: 94.9 %) |
+| 12 new hand-written designs x 3 clocks | **30/36 correct**, 27/29 when confidence >= 80 % |
+| Speed vs. OpenSTA sweep (48 runs) | **370x to 2,400x** faster, gap grows with design size |
+| Power estimate (vectorless, activity 0.1) | within 2x for ~90 % of unseen designs (early estimate only) |
 
-RTL (Verilog) -> Yosys Synthesis -> OpenSTA Timing Analysis -> Feature Extraction -> ML Model -> Violation Prediction + Safe Clock Suggestion
+Feature ablation (XGBoost accuracy): clock only 0.775, + size 0.816, + shape 0.856,
+**+ logic depth / fan-out 0.881**, + corner 0.949.
+
+## What the tool gives you
+
+- PASS / VIOLATED with confidence, from LogReg, Random Forest and XGBoost
+- STA check at your clock and the **safe clock** (OpenSTA sweep)
+- **All corners** (ss / tt / ff): safe clock, Fmax and a sign-off clock
+- **Worst paths with fix hints** (long logic chain, slow cell / high fan-out, I/O-bound paths)
+- Training-range check (warns when your design is unlike the training data)
+- SDC input (`create_clock`, `set_input_delay`, `set_output_delay`)
+- Combinational designs (virtual clock), multi-file designs, auto top and clock detection
+- Streamlit app with history table and CSV export
+
+## Quick start
+
+```bash
+pip install -r requirements.txt          # also needs yosys and sta (OpenSTA) on PATH
+# set the Sky130 .lib path in dataset_engine/run_experiments.sh (LIB=...)
+
+python3 ml/predict_user_design.py test_rtl/fir4.v --clock 5 --all-corners
+python3 ml/predict_user_design.py my.v --sdc my.sdc
+python3 -m streamlit run app.py
+```
+
+Works best for single-clock, synthesizable Verilog-2001 designs from about 7 to 10,000 cells.
+SystemVerilog, VHDL, testbenches and multi-clock designs are not supported.
 
 ## Dataset
 
-- 5 designs: MAC unit, 8-bit ALU, 4-bit Multiplier, 8-bit Counter, Shift Register
-- 580 configurations (clock period x input/output delay sweeps)
-- PDK: Sky130 HD standard cell library
-- Features: clock_period, input_delay, output_delay, cell_count, chip_area, WNS, TNS
+139 designs: 24 ISCAS'89, 9 OpenCores (SPI, I2C, UART, USB PHY, AES, DES...), 71 generated
+sequential and 35 generated combinational designs (`dataset_engine/gen_designs.py`).
+Each design: Yosys synthesis to Sky130, then OpenSTA at 16 clock periods x 3 I/O delays x 3 corners.
 
-## Models and Results
+## Rebuild everything
 
-| Model | 5-Fold CV Accuracy | Test Accuracy |
-|---|---|---|
-| Logistic Regression | 98.3% | 100% |
-| Random Forest | 99.8% | 100% |
-| XGBoost | 100.0% | 100% |
+```bash
+python3 dataset_engine/gen_designs.py                   # generated RTL + manifest
+./dataset_engine/preflight_v4.sh                        # synthesis of all designs
+python3 ml/features_v4.py dataset_engine/benchmarks_v4.csv reports/v4 dataset_engine/features_v4.csv
+./dataset_engine/run_experiments_v4.sh                  # 20,016 STA runs
+./dataset_engine/power_v4.sh                            # power labels
+python3 ml/rtl_features_v4.py dataset_engine/benchmarks_v4.csv dataset_engine/rtl_features_v4.csv
+python3 ml/eval_v4.py                                   # ablation + saved models
+python3 ml/eval_extra_v4.py                             # before-synthesis, power, runtime
+python3 ml/eval_by_source_v4.py                         # per-source, leave-source-out, learning curve
+python3 ml/tune_threshold_v4.py                         # recall-first cut-off
+```
 
-5-fold cross validation confirms no overfitting. WNS deterministically derives from clock period, which is reflected consistently across all folds.
+## Repository map
 
-## Key Feature: Predict Any User Design
+| Path | What it is |
+|---|---|
+| `dataset_engine/benchmarks_v4.csv` | list of the 139 designs (files, top, clock port) |
+| `dataset_engine/gen_designs.py` | generator for the 106 parameterized designs |
+| `dataset_engine/preflight_v4.sh`, `run_experiments_v4.sh`, `power_v4.sh` | synthesis, STA and power engines |
+| `dataset_engine/timing_dataset_v4.csv` | the dataset (20,016 rows) |
+| `ml/features_v4.py`, `ml/rtl_features_v4.py` | netlist and RTL-level features |
+| `ml/eval_*.py`, `ml/tune_threshold_v4.py` | experiments; results in `ml/results_*.csv` |
+| `ml/predict_user_design.py` | the tool (CLI, also used by the app) |
+| `app.py` | Streamlit app |
+| `test_rtl/` | 12 unseen test designs |
+| `archive/` | earlier versions (the Phase-2 model used WNS/TNS as inputs, i.e. target leakage, and was replaced) |
 
-Run this command to test any Verilog design:
+## Limitations
 
-    python3 ml/predict_user_design.py rtl/mac_unit.v mac_unit 5.0 0.5 0.5
+Pre-layout (no wire parasitics, ideal clock), one PDK, synthesis without a timing target,
+small-to-medium designs only, vectorless power. STA remains the final judge; PreSTA is an early warning.
 
-Arguments are: file path, module name, clock period, input delay, output delay.
+## Next
 
-Example output:
+Graph neural network on the netlist (per-path slack), clock-aware synthesis, post-layout prediction,
+more real designs.
 
-    STATUS        : TIMING VIOLATED
-    SUGGESTION    : Use clock >= 6.5 ns
+## Author
 
-Successfully tested on 8+ unseen designs beyond the training set, including JK flip-flop, 4x1 MUX, 2x4 decoder, 4x2 encoder, AXI-Lite slave, and synchronous FIFO.
-
-## Web Interface
-
-A Streamlit app is included for interactive testing without using the terminal:
-
-    streamlit run app.py
-
-Upload any .v file, set clock and delay values, and get instant predictions with live timing-sweep visualization specific to that design.
-
-## Add New Design to Dataset
-
-    bash scripts/add_new_design.sh rtl/your_design.v your_module
-    python3 ml/train_model.py
-
-## Project Structure
-
-    timing_predictor/
-    |-- rtl/         RTL Verilog designs
-    |-- scripts/     Yosys and OpenSTA automation scripts
-    |-- dataset/     Generated timing dataset (CSV)
-    |-- ml/          ML training, prediction, and visualization scripts
-    |-- app.py       Streamlit web interface
-
-## Tools Used
-
-- Yosys 0.33 - Logic synthesis
-- OpenSTA 2.7.0 - Static timing analysis
-- Sky130 HD PDK - Standard cell library
-- Python - pandas, scikit-learn, XGBoost, matplotlib, seaborn, Streamlit
-
-## Visualizations
-
-### Violation Probability Heatmap
-![Heatmap](ml/violation_heatmap.png)
-
-### Model Comparison
-![Model Comparison](ml/model_comparison.png)
-
-### Feature Importance
-![Feature Importance](ml/feature_importance.png)
-
-### Confusion Matrix
-![Confusion Matrix](ml/confusion_matrix.png)
+Divya Gupta, B.Tech ECE (VLSI), JIIT Noida. Supervisor: Dr. Archana Pandey.
