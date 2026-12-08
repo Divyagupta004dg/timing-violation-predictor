@@ -1,241 +1,249 @@
-import subprocess
-import sys
-import os
-import re
-import pandas as pd
-import numpy as np
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.preprocessing import LabelEncoder
-from xgboost import XGBClassifier
+#!/usr/bin/env python3
+"""PreSTA v4 predictor: will this RTL meet setup timing at my clock?
 
-LIB = "/home/divya/OpenLane/designs/full_adder/runs/RUN_2026.01.16_13.45.09/issue_reproducible/pdk/sky130A/libs.ref/sky130_fd_sc_hd/lib/sky130_fd_sc_hd__tt_025C_1v80.lib"
+Usage:
+  python3 ml/predict_user_design.py <file.v> [more.v ...] --clock 5.0
+         [--top NAME] [--clk-port NAME] [--delay 0.3] [--corner tt|ss|ff] [--no-plot]
 
-# ── Train model on existing dataset ──────────────────────
-df = pd.read_csv('dataset/timing_dataset.csv')
-le = LabelEncoder()
-df['design_enc'] = le.fit_transform(df['design'])
+Steps: input checks -> Yosys synthesis -> netlist features -> range check
+       -> ML prediction (LogReg, RF, XGBoost; saved v4 models, no retraining)
+       -> STA sweep in the chosen corner -> safe clock + STA check of the ML answer.
+Import run(...) from Streamlit to get the same result as a dict."""
+import argparse, json, os, re, subprocess, sys, tempfile
+import joblib, pandas as pd
 
-features = ['design_enc', 'clock_period_ns', 'input_delay', 'output_delay',
-            'cell_count', 'chip_area', 'wns', 'tns']
-X = df[features]
-y = df['setup_violated']
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+from features_v4 import features as netlist_features
 
-rf = RandomForestClassifier(n_estimators=100, random_state=42)
-rf.fit(X, y)
-xgb = XGBClassifier(n_estimators=100, random_state=42, eval_metric='logloss')
-xgb.fit(X, y)
-print("Models ready.\n")
+CORNERS = {"ss": ("ss_100C_1v60", 100, 1.60), "tt": ("tt_025C_1v80", 25, 1.80), "ff": ("ff_n40C_1v95", -40, 1.95)}
+CLOCK_NAMES = ["clk", "clock", "ck", "clk_i", "clk_in", "wb_clk_i", "sys_clk", "aclk", "hclk", "pclk"]
+SV_WORDS = re.compile(r"\b(always_ff|always_comb|always_latch|logic|interface|typedef|package|import)\b")
+BORDER = 0.15      # user clock within 15% of the safe clock -> borderline
+SWEEP = [round(0.25 * i, 2) for i in range(2, 81)] + [25.0, 30.0, 40.0, 50.0]
 
-# ── Get user inputs ───────────────────────────────────────
-if len(sys.argv) < 4:
-    print("Usage: python3 predict_user_design.py <file.v> <top_module> <clock_ns> [input_delay] [output_delay]")
-    print("Example: python3 predict_user_design.py my_design.v my_alu 8.0 0.5 0.5")
-    sys.exit(1)
 
-verilog_file  = sys.argv[1]
-top_module    = sys.argv[2]
-clock_period  = float(sys.argv[3])
-input_delay   = float(sys.argv[4]) if len(sys.argv) > 4 else round(clock_period * 0.1, 2)
-output_delay  = float(sys.argv[5]) if len(sys.argv) > 5 else input_delay
+class PrestaError(Exception):
+    """A problem with the user's input, shown as a clear message instead of a crash."""
 
-if not os.path.exists(verilog_file):
-    print(f"ERROR: File not found: {verilog_file}")
-    sys.exit(1)
 
-print(f"Design file  : {verilog_file}")
-print(f"Top module   : {top_module}")
-print(f"Clock period : {clock_period} ns")
-print(f"Input delay  : {input_delay} ns")
-print("-" * 45)
+def lib_dir():
+    sh = open(os.path.join(ROOT, "dataset_engine/run_experiments.sh")).read()
+    return os.path.dirname(re.search(r'^LIB="([^"]+)"', sh, re.M).group(1))
 
-# ── Step 1: Synthesis ─────────────────────────────────────
-print("\n[1/4] Running Yosys synthesis...")
-netlist_file = f"reports/user_{top_module}_netlist.v"
-synth_log    = f"reports/user_{top_module}_synth.log"
 
-synth_cmd = f"""
-read_verilog {verilog_file}
-hierarchy -check -top {top_module}
-proc; opt; techmap; opt
-dfflibmap -liberty {LIB}
-abc -liberty {LIB}
-stat -liberty {LIB}
-write_verilog -noattr {netlist_file}
-"""
+def strip_comments(t):
+    return re.sub(r"//.*?$|/\*.*?\*/", "", t, flags=re.S | re.M)
 
-result = subprocess.run(['yosys', '-p', synth_cmd],
-                        capture_output=True, text=True)
-with open(synth_log, 'w') as f:
-    f.write(result.stdout + result.stderr)
 
-# Extract cells and area
-cells = 0
-area  = 0.0
-for line in result.stdout.splitlines():
-    if 'Number of cells:' in line:
-        cells = int(line.strip().split()[-1])
-    if 'Chip area for module' in line:
-        area = float(line.strip().split()[-1])
+def check_inputs(files, top, clk_port):
+    """Find top module and clock port, and reject what the flow cannot handle."""
+    if not files:
+        raise PrestaError("Give at least one Verilog file.")
+    src = ""
+    for f in files:
+        if not os.path.isfile(f):
+            raise PrestaError(f"File not found: {f}")
+        if not f.endswith((".v", ".vh")):
+            raise PrestaError(f"{f}: only Verilog (.v) is supported.")
+        src += strip_comments(open(f, errors="ignore").read()) + "\n"
+    if not src.strip():
+        raise PrestaError("The Verilog file is empty.")
+    if SV_WORDS.search(src):
+        raise PrestaError("SystemVerilog keywords found (logic/always_ff/...). Only Verilog-2001 is supported.")
+    mods = re.findall(r"^\s*module\s+(\w+)", src, re.M)
+    if not mods:
+        raise PrestaError("No 'module' found in the file(s).")
+    if top is None:
+        used = {m for m in mods if re.search(rf"^\s*{m}\s+(#\s*\(.*?\)\s*)?\w+\s*\(", src, re.M | re.S)}
+        tops = [m for m in mods if m not in used]
+        if len(tops) != 1:
+            raise PrestaError(f"Could not pick the top module automatically ({', '.join(tops or mods)}). Use --top NAME.")
+        top = tops[0]
+    elif top not in mods:
+        raise PrestaError(f"Top module '{top}' not found. Modules in file: {', '.join(mods)}")
+    m = re.search(rf"^\s*module\s+{top}\b(.*?)endmodule", src, re.S | re.M)
+    body = m.group(1) if m else src
+    inputs = set(re.findall(r"\binput\b[^;)]*?(\w+)\s*(?=[,;)])", body))
+    for decl in re.findall(r"\binput\b([^;]*)", body):
+        inputs |= set(re.findall(r"\b([A-Za-z_]\w*)\b", re.sub(r"\[.*?\]", "", decl)))
+    inputs -= {"input", "wire", "reg", "signed"}
+    if clk_port is None:
+        found = [c for c in CLOCK_NAMES if any(i.lower() == c for i in inputs)]
+        clocky = [i for i in inputs if re.search(r"(^|_)(clk|clock)(_|$)", i.lower())]
+        if found:
+            clk_port = next(i for i in inputs if i.lower() == found[0])
+        elif clocky:
+            clk_port = sorted(clocky)[0]
+        if len(set(clocky) | ({clk_port} if clk_port else set())) > 1:
+            print(f"  note: several clock-like inputs {sorted(set(clocky))}; using '{clk_port}'. "
+                  "Multi-clock designs are not supported, results are for this clock only.")
+    elif clk_port not in inputs:
+        raise PrestaError(f"Clock port '{clk_port}' is not an input of '{top}'.")
+    return top, clk_port  # clk_port None -> combinational (virtual clock)
 
-if cells == 0:
-    print("ERROR: Synthesis failed. Check your Verilog file.")
-    sys.exit(1)
 
-print(f"    Cells : {cells}")
-print(f"    Area  : {area:.2f} um2")
+def synthesize(files, top, workdir):
+    lib = os.path.join(lib_dir(), "sky130_fd_sc_hd__tt_025C_1v80.lib")
+    nl, log = os.path.join(workdir, f"{top}_netlist.v"), os.path.join(workdir, f"{top}_synth.log")
+    inc = " ".join(f"-I{d}" for d in sorted({os.path.dirname(os.path.abspath(f)) for f in files}))
+    script = (f"read_verilog {inc} {' '.join(files)}; hierarchy -check -top {top}; flatten; proc; opt; "
+              f"memory; opt; techmap; opt; dfflibmap -liberty {lib}; abc -liberty {lib}; "
+              f"stat -liberty {lib}; write_verilog -noattr {nl}")
+    r = subprocess.run(["yosys", "-p", script], capture_output=True, text=True, timeout=1800)
+    open(log, "w").write(r.stdout + r.stderr)
+    if r.returncode != 0 or not os.path.exists(nl):
+        err = [l for l in (r.stdout + r.stderr).splitlines() if "ERROR" in l]
+        raise PrestaError("Yosys synthesis failed: " + (err[0] if err else f"see {log}"))
+    cells = re.findall(r"Number of cells:\s+(\d+)", r.stdout)
+    area = re.findall(r"Chip area for module.*?:\s+([\d.]+)", r.stdout)
+    if not cells or int(cells[-1]) == 0:
+        raise PrestaError("Synthesis produced no cells (design optimised away or has no outputs).")
+    return nl, int(cells[-1]), float(area[-1]) if area else 0.0
 
-# ── Step 2: STA ───────────────────────────────────────────
-print("\n[2/4] Running OpenSTA timing analysis...")
-sta_script = f"""
-read_liberty {LIB}
-read_verilog {netlist_file}
-link_design {top_module}
-create_clock -name clk -period {clock_period} [get_ports clk]
-set_input_delay {input_delay} -clock clk [all_inputs]
-set_output_delay {output_delay} -clock clk [all_outputs]
-report_wns
-report_tns
-report_checks -path_delay max -format short
-exit
-"""
 
-sta_tcl = f"/tmp/user_sta_{top_module}.tcl"
-with open(sta_tcl, 'w') as f:
-    f.write(sta_script)
-
-sta_result = subprocess.run(['sta', sta_tcl],
-                            capture_output=True, text=True)
-sta_out = sta_result.stdout
-
-wns = 0.0
-tns = 0.0
-for line in sta_out.splitlines():
-    if line.startswith('wns'):
-        try: wns = float(line.split()[2])
-        except: pass
-    if line.startswith('tns'):
-        try: tns = float(line.split()[2])
-        except: pass
-
-print(f"    WNS : {wns} ns")
-print(f"    TNS : {tns} ns")
-
-# ── Step 3: ML Prediction ─────────────────────────────────
-print("\n[3/4] Running ML prediction...")
-
-# Use median design encoding for unknown design
-d_enc = df['design_enc'].median()
-
-sample = pd.DataFrame([[d_enc, clock_period, input_delay, output_delay,
-                        cells, area, wns, tns]], columns=features)
-
-rf_pred  = rf.predict(sample)[0]
-xgb_pred = xgb.predict(sample)[0]
-rf_prob  = rf.predict_proba(sample)[0][1]
-xgb_prob = xgb.predict_proba(sample)[0][1]
-
-print(f"    Random Forest  : {'VIOLATED' if rf_pred else 'PASS'} (violation prob: {rf_prob*100:.1f}%)")
-print(f"    XGBoost        : {'VIOLATED' if xgb_pred else 'PASS'} (violation prob: {xgb_prob*100:.1f}%)")
-
-# ── Step 4: Suggest safe clock ────────────────────────────
-print("\n[4/4] Finding minimum safe clock period...")
-
-safe_clock = None
-for clk in np.arange(0.5, 20.0, 1.0):
-    sta_q = f"""
-read_liberty {LIB}
-read_verilog {netlist_file}
-link_design {top_module}
-create_clock -name clk -period {clk} [get_ports clk]
-set_input_delay {input_delay} -clock clk [all_inputs]
-set_output_delay {output_delay} -clock clk [all_outputs]
-report_wns
-exit
-"""
-    with open('/tmp/sta_quick.tcl', 'w') as f:
-        f.write(sta_q)
-    r = subprocess.run(['sta', '/tmp/sta_quick.tcl'],
-                       capture_output=True, text=True)
-    w = 0.0
+def sta_sweep(nl, top, clk_port, delay, corner, periods):
+    lib = os.path.join(lib_dir(), f"sky130_fd_sc_hd__{CORNERS[corner][0]}.lib")
+    cc = "create_clock -name clk -period $P" + (f" [get_ports {clk_port}]" if clk_port else "")
+    tcl = (f"read_liberty {lib}\nread_verilog {nl}\nlink_design {top}\n"
+           f"foreach P {{{' '.join(map(str, periods))}}} {{\n  {cc}\n"
+           f"  set_input_delay {delay} -clock clk [all_inputs]\n"
+           f"  set_output_delay {delay} -clock clk [all_outputs]\n"
+           f"  puts \"ROW $P\"\n  report_worst_slack -max\n}}\nexit\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".tcl", delete=False) as f:
+        f.write(tcl)
+    r = subprocess.run(["sta", f.name], capture_output=True, text=True, timeout=1800, stdin=subprocess.DEVNULL)
+    res, p = {}, None
     for line in r.stdout.splitlines():
-        if line.startswith('wns'):
-            try: w = float(line.split()[2])
-            except: pass
-    if w >= 0.0:
-        safe_clock = clk
-        break
+        if line.startswith("ROW "):
+            p = float(line.split()[1])
+        elif line.startswith("worst slack") and p is not None:
+            try: res[p] = float(line.split()[-1])
+            except ValueError: pass
+    if not res:
+        raise PrestaError("OpenSTA gave no slack (check the clock port name).")
+    return res
 
-# ── Final Result ──────────────────────────────────────────
-print("\n" + "="*45)
-print("           PREDICTION RESULT")
-print("="*45)
-print(f"  Design        : {top_module}")
-print(f"  Tested clock  : {clock_period} ns")
-print(f"  WNS           : {wns} ns")
-print(f"  TNS           : {tns} ns")
-print(f"  Cells         : {cells}")
-print(f"  Area          : {area:.2f} um2")
-print("-"*45)
 
-if rf_pred == 0 and xgb_pred == 0:
-    print(f"  STATUS        : TIMING PASS ✓")
-    print(f"  Clock {clock_period}ns is SAFE for this design.")
-else:
-    print(f"  STATUS        : TIMING VIOLATED ✗")
-    if safe_clock:
-        print(f"  SUGGESTION    : Use clock >= {safe_clock} ns")
-        print(f"  (Minimum safe clock found by STA sweep)")
-    else:
-        print(f"  SUGGESTION    : Design too slow for tested range.")
+def run(files, clock, top=None, clk_port=None, delay=None, corner="tt", plot=True):
+    if corner not in CORNERS:
+        raise PrestaError("Corner must be ss, tt or ff.")
+    if clock <= 0:
+        raise PrestaError("Clock period must be positive (ns).")
+    delay = round(min(0.5, max(0.1, clock * 0.1)), 2) if delay is None else delay
+    top, clk_port = check_inputs(files, top, clk_port)
+    work = os.path.join(ROOT, "reports", "user"); os.makedirs(work, exist_ok=True)
+    nl, cells, area = synthesize(files, top, work)
+    ft = netlist_features(nl)
+    _, temp, volt = CORNERS[corner]
+    row = dict(clock_period_ns=clock, input_delay=delay, output_delay=delay, cell_count=cells,
+               chip_area=area, ff_count=ft["ff_count"], comb_count=ft["comb_count"],
+               ff_ratio=ft["ff_ratio"], is_seq=int(ft["ff_count"] > 0),
+               logic_depth=ft["logic_depth"], max_fanout=ft["max_fanout"],
+               avg_fanout=ft["avg_fanout"], temp_c=temp, voltage=volt)
 
-print("="*45)
-# ── Generate design-specific WNS vs Clock plot ───────────
-print("\nGenerating design-specific timing plot...")
-import matplotlib
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
+    rng = json.load(open(os.path.join(HERE, "train_range_v4.json")))
+    out_of_range = [f"{k} = {row[k]:g} (training range {lo:g} to {hi:g})"
+                    for k, (lo, hi) in rng.items() if not lo <= row[k] <= hi]
 
-sweep_clocks = []
-sweep_wns = []
+    preds = {}
+    for name in ["LogReg", "RF", "XGBoost"]:
+        pk = joblib.load(os.path.join(HERE, "models_v4", f"{name}.pkl"))
+        prob = float(pk["model"].predict_proba(pd.DataFrame([row])[pk["features"]])[0][1])
+        preds[name] = prob
+    p_viol = (preds["RF"] + preds["XGBoost"]) / 2           # the two best models
+    ml_label = "VIOLATED" if p_viol >= 0.5 else "PASS"
+    confidence = round(abs(p_viol - 0.5) * 200, 1)          # 0% = coin flip, 100% = sure
+    agree = (preds["RF"] >= 0.5) == (preds["XGBoost"] >= 0.5)
 
-for clk in np.arange(0.5, 15.0, 0.5):
-    sta_q = f"""
-read_liberty {LIB}
-read_verilog {netlist_file}
-link_design {top_module}
-create_clock -name clk -period {clk} [get_ports clk]
-set_input_delay {input_delay} -clock clk [all_inputs]
-set_output_delay {output_delay} -clock clk [all_outputs]
-report_wns
-exit
-"""
-    with open('/tmp/sweep_temp.tcl', 'w') as f:
-        f.write(sta_q)
-    r = subprocess.run(['sta', '/tmp/sweep_temp.tcl'], capture_output=True, text=True)
-    w = 0.0
-    for line in r.stdout.splitlines():
-        if line.startswith('wns'):
-            try: w = float(line.split()[2])
-            except: pass
-    sweep_clocks.append(clk)
-    sweep_wns.append(w)
+    sweep = sta_sweep(nl, top, clk_port, delay, corner, sorted(set(SWEEP + [clock])))
+    safe = next((p for p in sorted(sweep) if sweep[p] >= 0), None)
+    sta_slack = sweep.get(clock)
+    sta_label = None if sta_slack is None else ("VIOLATED" if sta_slack < 0 else "PASS")
+    borderline = safe is not None and abs(clock - safe) <= BORDER * safe
 
-plt.figure(figsize=(9, 5))
-display_vals = [w if w < 0 else 0.3 for w in sweep_wns]  # PASS ko visible height do
-colors = ['red' if w < 0 else 'green' for w in sweep_wns]
-plt.bar(sweep_clocks, display_vals, color=colors, width=0.4, alpha=0.8)
-plt.axhline(y=0, color='black', linestyle='--', linewidth=1)
-plt.xlabel('Clock Period (ns)')
-plt.ylabel('WNS (ns) — green bars show PASS region')
-plt.title(f'Timing Sweep — {top_module}\n(Red = Violation, Green = Pass)')
-plt.grid(axis='y', alpha=0.3)
+    warnings = []
+    if out_of_range:
+        warnings.append("Design is outside the training range, trust the STA result, not the ML guess: "
+                        + "; ".join(out_of_range))
+    if not agree:
+        warnings.append("RF and XGBoost disagree, low confidence.")
+    if borderline:
+        warnings.append(f"Clock {clock} ns is within {int(BORDER*100)}% of the safe clock {safe} ns (borderline).")
+    if confidence < 40:
+        warnings.append("Low ML confidence.")
 
-# Annotate actual values
-for clk, w in zip(sweep_clocks, sweep_wns):
-    label = f'{w:.2f}' if w < 0 else 'PASS'
-    y_pos = w if w < 0 else 0.32
-    plt.text(clk, y_pos, label, ha='center', fontsize=7, rotation=90)
+    result = dict(top=top, clock_port=clk_port or "none (virtual clock)",
+                  design_type="sequential" if ft["ff_count"] > 0 else "combinational",
+                  corner=corner, clock_ns=clock, io_delay_ns=delay, cells=cells, area_um2=round(area, 2),
+                  ff_count=ft["ff_count"], comb_count=ft["comb_count"], logic_depth=ft["logic_depth"],
+                  max_fanout=ft["max_fanout"], ml_prediction=ml_label,
+                  violation_probability={k: round(v, 3) for k, v in preds.items()},
+                  confidence_pct=confidence, in_training_range=not out_of_range,
+                  sta_slack_ns=sta_slack, sta_result=sta_label,
+                  ml_matches_sta=(sta_label == ml_label) if sta_label else None,
+                  safe_clock_ns=safe, warnings=warnings, netlist=nl)
+    if plot:
+        result["plot"] = save_plot(top, corner, sweep, clock, safe)
+    return result
 
-plt.tight_layout()
-plt.savefig(f'ml/live_{top_module}_sweep.png', dpi=150)
-print(f"Saved: ml/live_{top_module}_sweep.png")
+
+def save_plot(top, corner, sweep, clock, safe):
+    import matplotlib; matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    ps = sorted(p for p in sweep if p <= max(20.0, (safe or 0) * 1.5))
+    ws = [sweep[p] for p in ps]
+    fig, ax = plt.subplots(figsize=(9, 4.5))
+    ax.plot(ps, ws, marker="o", ms=3, color="#1F3A5F")
+    ax.axhline(0, color="black", lw=1, ls="--")
+    ax.fill_between(ps, ws, 0, where=[w < 0 for w in ws], color="#C0392B", alpha=0.25, label="VIOLATED")
+    ax.fill_between(ps, ws, 0, where=[w >= 0 for w in ws], color="#2E8B57", alpha=0.25, label="PASS")
+    ax.axvline(clock, color="#6B7280", ls=":", label=f"your clock {clock} ns")
+    if safe:
+        ax.axvline(safe, color="#2E8B57", ls="-.", label=f"safe clock {safe} ns")
+    ax.set_xlabel("Clock period (ns)"); ax.set_ylabel("Worst slack (ns)")
+    ax.set_title(f"{top}: STA sweep, {corner} corner"); ax.legend(); ax.grid(alpha=0.3)
+    os.makedirs(os.path.join(HERE, "plots"), exist_ok=True)
+    path = os.path.join(HERE, "plots", f"live_{top}_{corner}_sweep.png")
+    fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
+    return path
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PreSTA: early setup-timing check for Verilog RTL")
+    ap.add_argument("files", nargs="+"); ap.add_argument("--clock", type=float, required=True)
+    ap.add_argument("--top"); ap.add_argument("--clk-port"); ap.add_argument("--delay", type=float)
+    ap.add_argument("--corner", default="tt", choices=list(CORNERS)); ap.add_argument("--no-plot", action="store_true")
+    ap.add_argument("--json", action="store_true", help="print the result as JSON")
+    a = ap.parse_args()
+    try:
+        r = run(a.files, a.clock, a.top, a.clk_port, a.delay, a.corner, plot=not a.no_plot)
+    except PrestaError as e:
+        print(f"ERROR: {e}"); sys.exit(1)
+    except subprocess.TimeoutExpired:
+        print("ERROR: tool timed out (design too large?)"); sys.exit(1)
+    if a.json:
+        print(json.dumps(r, indent=1)); return
+    line = "=" * 52
+    print(f"\n{line}\n  PreSTA result: {r['top']}  ({r['design_type']}, {r['corner']} corner)\n{line}")
+    print(f"  Clock / I/O delay : {r['clock_ns']} ns / {r['io_delay_ns']} ns   (clock port: {r['clock_port']})")
+    print(f"  Cells / area      : {r['cells']} / {r['area_um2']} um2")
+    print(f"  FF / comb / depth : {r['ff_count']} / {r['comb_count']} / {r['logic_depth']}   max fan-out {r['max_fanout']}")
+    print(f"  Training range    : {'inside' if r['in_training_range'] else 'OUTSIDE'}")
+    print("-" * 52)
+    vp = r["violation_probability"]
+    print(f"  ML prediction     : {r['ml_prediction']}   (confidence {r['confidence_pct']}%)")
+    print(f"    P(violation)    : LogReg {vp['LogReg']:.2f} | RF {vp['RF']:.2f} | XGBoost {vp['XGBoost']:.2f}")
+    print(f"  STA check         : {r['sta_result']}  (worst slack {r['sta_slack_ns']} ns)"
+          + ("" if r["ml_matches_sta"] is None else ("   ML correct" if r["ml_matches_sta"] else "   ML WRONG")))
+    print(f"  Safe clock (STA)  : {r['safe_clock_ns'] if r['safe_clock_ns'] else 'none up to 50 ns'} ns")
+    for w in r["warnings"]:
+        print(f"  ! {w}")
+    if r.get("plot"):
+        print(f"  Plot              : {r['plot']}")
+    print(line)
+
+
+if __name__ == "__main__":
+    main()
