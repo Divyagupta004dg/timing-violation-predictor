@@ -16,3 +16,9 @@ dataset_engine/benchmarks_clean/
 reports/
 ml/live_*_sweep.png
 temp.v
+# v4 logs and per-design temp outputs (rebuilt by the scripts)
+dataset_engine/*.log
+dataset_engine/v4_rows/
+dataset_engine/power_rows/
+ml/__pycache__/
+*.swp
