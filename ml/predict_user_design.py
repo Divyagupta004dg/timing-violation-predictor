@@ -34,6 +34,12 @@ PATH_LINE = re.compile(r"^\s*(-?[\d.]+)\s+(-?[\d.]+)\s+[\^v]\s+(\S+?)/(\w+)\s+\(
 _MODELS = {}
 
 
+def violation_cutoff():
+    """Cut-off for VIOLATED, tuned on training data by ml/tune_threshold_v4.py (default 0.5)."""
+    f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "threshold_v4.json")
+    return json.load(open(f))["threshold"] if os.path.exists(f) else 0.5
+
+
 class PrestaError(Exception):
     """A problem with the user's input, shown as a clear message instead of a crash."""
 
@@ -286,9 +292,11 @@ def run(files, clock=None, top=None, clk_port=None, delay=None, corner="tt", plo
 
     preds = ml_predict(row)
     p_viol = (preds["RF"] + preds["XGBoost"]) / 2           # the two best models
-    ml_label = "VIOLATED" if p_viol >= 0.5 else "PASS"
-    confidence = round(abs(p_viol - 0.5) * 200, 1)          # 0% = coin flip, 100% = sure
-    agree = (preds["RF"] >= 0.5) == (preds["XGBoost"] >= 0.5)
+    T = violation_cutoff()
+    ml_label = "VIOLATED" if p_viol >= T else "PASS"
+    # 0% = on the cut-off, 100% = probability 0 or 1
+    confidence = round(100 * ((p_viol - T) / (1 - T) if p_viol >= T else (T - p_viol) / T), 1)
+    agree = (preds["RF"] >= T) == (preds["XGBoost"] >= T)
 
     power_mw = None
     pp = os.path.join(HERE, "models_v4", "power_XGBoost.pkl")
@@ -345,7 +353,7 @@ def run(files, clock=None, top=None, clk_port=None, delay=None, corner="tt", plo
             s_c = next((p for p in sorted(sw) if sw[p] >= 0), None)
             pr = ml_predict(dict(row, temp_c=t, voltage=v))
             pv_c = (pr["RF"] + pr["XGBoost"]) / 2
-            table.append(dict(corner=c, temp_c=t, voltage=v, ml_prediction="VIOLATED" if pv_c >= 0.5 else "PASS",
+            table.append(dict(corner=c, temp_c=t, voltage=v, ml_prediction="VIOLATED" if pv_c >= violation_cutoff() else "PASS",
                               p_violation=round(pv_c, 3),
                               sta_slack_ns=None if sw.get(clock) is None else round(sw[clock], 3),
                               sta_result=None if sw.get(clock) is None else ("VIOLATED" if sw[clock] < 0 else "PASS"),

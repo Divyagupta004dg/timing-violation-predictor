@@ -1,0 +1,4 @@
+{
+ "threshold": 0.2,
+ "chosen_by": "max F2 on design-wise out-of-fold predictions"
+}
