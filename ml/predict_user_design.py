@@ -4,6 +4,7 @@
 Usage:
   python3 ml/predict_user_design.py <file.v> [more.v ...] --clock 5.0
          [--top NAME] [--clk-port NAME] [--delay 0.3] [--corner tt|ss|ff] [--no-plot]
+  python3 ml/predict_user_design.py <file.v> --sdc constraints.sdc     (clock + I/O delays from SDC)
 
 Steps: input checks -> Yosys synthesis -> netlist features -> range check
        -> ML prediction (LogReg, RF, XGBoost; saved v4 models, no retraining)
@@ -24,6 +25,9 @@ BORDER = 0.15      # user clock within 15% of the safe clock -> borderline
 SWEEP = [round(0.25 * i, 2) for i in range(2, 81)] + [25.0, 30.0, 40.0, 50.0]
 
 
+SDC_OK = {"create_clock", "set_input_delay", "set_output_delay"}
+
+
 class PrestaError(Exception):
     """A problem with the user's input, shown as a clear message instead of a crash."""
 
@@ -31,6 +35,38 @@ class PrestaError(Exception):
 def lib_dir():
     sh = open(os.path.join(ROOT, "dataset_engine/run_experiments.sh")).read()
     return os.path.dirname(re.search(r'^LIB="([^"]+)"', sh, re.M).group(1))
+
+
+def parse_sdc(path):
+    """Read clock period/port and I/O delays from a simple SDC file.
+    Used: create_clock, set_input_delay, set_output_delay. Other commands are reported as ignored."""
+    if not os.path.isfile(path):
+        raise PrestaError(f"SDC file not found: {path}")
+    text = re.sub(r"#.*", "", open(path, errors="ignore").read()).replace("\\\n", " ")
+    out, ignored = {}, []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        cmd = line.split()[0]
+        if cmd == "create_clock":
+            m = re.search(r"-period\s+([\d.]+)", line)
+            if not m:
+                raise PrestaError("create_clock in SDC has no -period.")
+            out.setdefault("clock", float(m.group(1)))
+            pm = re.search(r"get_ports\s+\{?\s*(\w+)", line)
+            if pm:
+                out.setdefault("clk_port", pm.group(1))
+        elif cmd in ("set_input_delay", "set_output_delay"):
+            vals = re.findall(r"(?<![-\w])([\d]+\.?[\d]*)(?![\w])", re.sub(r"\[.*?\]", "", line))
+            if vals:
+                out.setdefault("in_delay" if cmd == "set_input_delay" else "out_delay", float(vals[0]))
+        else:
+            ignored.append(cmd)
+    if "clock" not in out:
+        raise PrestaError("SDC has no create_clock -period.")
+    out["ignored"] = sorted(set(ignored))
+    return out
 
 
 def strip_comments(t):
@@ -103,13 +139,14 @@ def synthesize(files, top, workdir):
     return nl, int(cells[-1]), float(area[-1]) if area else 0.0
 
 
-def sta_sweep(nl, top, clk_port, delay, corner, periods):
+def sta_sweep(nl, top, clk_port, delay, corner, periods, out_delay=None):
+    out_delay = delay if out_delay is None else out_delay
     lib = os.path.join(lib_dir(), f"sky130_fd_sc_hd__{CORNERS[corner][0]}.lib")
     cc = "create_clock -name clk -period $P" + (f" [get_ports {clk_port}]" if clk_port else "")
     tcl = (f"read_liberty {lib}\nread_verilog {nl}\nlink_design {top}\n"
            f"foreach P {{{' '.join(map(str, periods))}}} {{\n  {cc}\n"
            f"  set_input_delay {delay} -clock clk [all_inputs]\n"
-           f"  set_output_delay {delay} -clock clk [all_outputs]\n"
+           f"  set_output_delay {out_delay} -clock clk [all_outputs]\n"
            f"  puts \"ROW $P\"\n  report_worst_slack -max\n}}\nexit\n")
     with tempfile.NamedTemporaryFile("w", suffix=".tcl", delete=False) as f:
         f.write(tcl)
@@ -126,18 +163,29 @@ def sta_sweep(nl, top, clk_port, delay, corner, periods):
     return res
 
 
-def run(files, clock, top=None, clk_port=None, delay=None, corner="tt", plot=True):
+def run(files, clock=None, top=None, clk_port=None, delay=None, corner="tt", plot=True,
+        sdc=None, out_delay=None):
+    sdc_info = None
+    if sdc:
+        sdc_info = parse_sdc(sdc)
+        clock = sdc_info["clock"] if clock is None else clock
+        clk_port = clk_port or sdc_info.get("clk_port")
+        delay = sdc_info.get("in_delay", delay)
+        out_delay = sdc_info.get("out_delay", out_delay)
+    if clock is None:
+        raise PrestaError("Give --clock or an SDC file with create_clock.")
     if corner not in CORNERS:
         raise PrestaError("Corner must be ss, tt or ff.")
     if clock <= 0:
         raise PrestaError("Clock period must be positive (ns).")
     delay = round(min(0.5, max(0.1, clock * 0.1)), 2) if delay is None else delay
+    out_delay = delay if out_delay is None else out_delay
     top, clk_port = check_inputs(files, top, clk_port)
     work = os.path.join(ROOT, "reports", "user"); os.makedirs(work, exist_ok=True)
     nl, cells, area = synthesize(files, top, work)
     ft = netlist_features(nl)
     _, temp, volt = CORNERS[corner]
-    row = dict(clock_period_ns=clock, input_delay=delay, output_delay=delay, cell_count=cells,
+    row = dict(clock_period_ns=clock, input_delay=delay, output_delay=out_delay, cell_count=cells,
                chip_area=area, ff_count=ft["ff_count"], comb_count=ft["comb_count"],
                ff_ratio=ft["ff_ratio"], is_seq=int(ft["ff_count"] > 0),
                logic_depth=ft["logic_depth"], max_fanout=ft["max_fanout"],
@@ -157,7 +205,15 @@ def run(files, clock, top=None, clk_port=None, delay=None, corner="tt", plot=Tru
     confidence = round(abs(p_viol - 0.5) * 200, 1)          # 0% = coin flip, 100% = sure
     agree = (preds["RF"] >= 0.5) == (preds["XGBoost"] >= 0.5)
 
-    sweep = sta_sweep(nl, top, clk_port, delay, corner, sorted(set(SWEEP + [clock])))
+    power_mw = None
+    pp = os.path.join(HERE, "models_v4", "power_XGBoost.pkl")
+    if os.path.exists(pp):
+        pk = joblib.load(pp)
+        prow = dict(row, freq_ghz=1.0 / clock)
+        pv = 10 ** float(pk["model"].predict(pd.DataFrame([prow])[pk["features"]])[0])
+        power_mw = round(pv * cells if pk.get("target") == "log10(mW/cell)" else pv, 4)
+
+    sweep = sta_sweep(nl, top, clk_port, delay, corner, sorted(set(SWEEP + [clock])), out_delay)
     safe = next((p for p in sorted(sweep) if sweep[p] >= 0), None)
     sta_slack = sweep.get(clock)
     sta_label = None if sta_slack is None else ("VIOLATED" if sta_slack < 0 else "PASS")
@@ -173,10 +229,15 @@ def run(files, clock, top=None, clk_port=None, delay=None, corner="tt", plot=Tru
         warnings.append(f"Clock {clock} ns is within {int(BORDER*100)}% of the safe clock {safe} ns (borderline).")
     if confidence < 40:
         warnings.append("Low ML confidence.")
+    if sdc_info and sdc_info["ignored"]:
+        warnings.append("SDC commands not used by PreSTA (only clock and I/O delays are): "
+                        + ", ".join(sdc_info["ignored"]))
 
     result = dict(top=top, clock_port=clk_port or "none (virtual clock)",
                   design_type="sequential" if ft["ff_count"] > 0 else "combinational",
-                  corner=corner, clock_ns=clock, io_delay_ns=delay, cells=cells, area_um2=round(area, 2),
+                  corner=corner, clock_ns=clock, io_delay_ns=delay, out_delay_ns=out_delay,
+                  constraints="SDC file" if sdc_info else "command line / defaults",
+                  power_mw_ml=power_mw, cells=cells, area_um2=round(area, 2),
                   ff_count=ft["ff_count"], comb_count=ft["comb_count"], logic_depth=ft["logic_depth"],
                   max_fanout=ft["max_fanout"], ml_prediction=ml_label,
                   violation_probability={k: round(v, 3) for k, v in preds.items()},
@@ -212,13 +273,14 @@ def save_plot(top, corner, sweep, clock, safe):
 
 def main():
     ap = argparse.ArgumentParser(description="PreSTA: early setup-timing check for Verilog RTL")
-    ap.add_argument("files", nargs="+"); ap.add_argument("--clock", type=float, required=True)
+    ap.add_argument("files", nargs="+"); ap.add_argument("--clock", type=float)
+    ap.add_argument("--sdc", help="SDC file (create_clock, set_input_delay, set_output_delay)")
     ap.add_argument("--top"); ap.add_argument("--clk-port"); ap.add_argument("--delay", type=float)
     ap.add_argument("--corner", default="tt", choices=list(CORNERS)); ap.add_argument("--no-plot", action="store_true")
     ap.add_argument("--json", action="store_true", help="print the result as JSON")
     a = ap.parse_args()
     try:
-        r = run(a.files, a.clock, a.top, a.clk_port, a.delay, a.corner, plot=not a.no_plot)
+        r = run(a.files, a.clock, a.top, a.clk_port, a.delay, a.corner, plot=not a.no_plot, sdc=a.sdc)
     except PrestaError as e:
         print(f"ERROR: {e}"); sys.exit(1)
     except subprocess.TimeoutExpired:
@@ -227,7 +289,8 @@ def main():
         print(json.dumps(r, indent=1)); return
     line = "=" * 52
     print(f"\n{line}\n  PreSTA result: {r['top']}  ({r['design_type']}, {r['corner']} corner)\n{line}")
-    print(f"  Clock / I/O delay : {r['clock_ns']} ns / {r['io_delay_ns']} ns   (clock port: {r['clock_port']})")
+    print(f"  Clock / I/O delay : {r['clock_ns']} ns / in {r['io_delay_ns']} out {r['out_delay_ns']} ns"
+          f"   (clock port: {r['clock_port']}, from {r['constraints']})")
     print(f"  Cells / area      : {r['cells']} / {r['area_um2']} um2")
     print(f"  FF / comb / depth : {r['ff_count']} / {r['comb_count']} / {r['logic_depth']}   max fan-out {r['max_fanout']}")
     print(f"  Training range    : {'inside' if r['in_training_range'] else 'OUTSIDE'}")
@@ -238,6 +301,8 @@ def main():
     print(f"  STA check         : {r['sta_result']}  (worst slack {r['sta_slack_ns']} ns)"
           + ("" if r["ml_matches_sta"] is None else ("   ML correct" if r["ml_matches_sta"] else "   ML WRONG")))
     print(f"  Safe clock (STA)  : {r['safe_clock_ns'] if r['safe_clock_ns'] else 'none up to 50 ns'} ns")
+    if r["power_mw_ml"] is not None:
+        print(f"  Power (ML est.)   : {r['power_mw_ml']} mW  (vectorless, input activity 0.1)")
     for w in r["warnings"]:
         print(f"  ! {w}")
     if r.get("plot"):

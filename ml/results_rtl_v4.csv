@@ -1,0 +1,7 @@
+inputs,model,accuracy,f1,recall_violated
+RTL only (before synthesis),RF,0.903,0.899,0.895
+RTL only (before synthesis),XGBoost,0.917,0.915,0.917
+Netlist (after synthesis),RF,0.941,0.94,0.942
+Netlist (after synthesis),XGBoost,0.949,0.948,0.951
+RTL + netlist,RF,0.944,0.942,0.945
+RTL + netlist,XGBoost,0.948,0.947,0.953
