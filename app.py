@@ -30,6 +30,8 @@ with st.sidebar:
                           format_func=lambda c: {"tt": "tt (typical, 25°C, 1.80 V)",
                                                  "ss": "ss (slow, 100°C, 1.60 V)",
                                                  "ff": "ff (fast, -40°C, 1.95 V)"}[c])
+    all_corners = st.checkbox("Check all corners (ss / tt / ff)", value=True)
+    n_paths = st.slider("Worst paths to explain", 0, 5, 3)
     with st.expander("Advanced (leave empty for auto-detect)"):
         top = st.text_input("Top module") or None
         clk_port = st.text_input("Clock port") or None
@@ -53,7 +55,8 @@ if go:
         open(sdc_path, "wb").write(sdc.getbuffer())
     with st.spinner("Synthesis, prediction and STA sweep..."):
         try:
-            r = presta.run(paths, clock, top=top, clk_port=clk_port, delay=delay, corner=corner, sdc=sdc_path)
+            r = presta.run(paths, clock, top=top, clk_port=clk_port, delay=delay, corner=corner, sdc=sdc_path,
+                           all_corners=all_corners, paths=n_paths)
         except presta.PrestaError as e:
             st.error(f"Input problem: {e}"); st.stop()
         except Exception as e:
@@ -88,6 +91,24 @@ if go:
     with right:
         if r.get("plot"):
             st.image(r["plot"], caption="STA sweep: worst slack vs clock period")
+
+    if r.get("corners"):
+        st.markdown("**All corners** (same clock and I/O delay)")
+        st.dataframe(pd.DataFrame(r["corners"]))
+        if r.get("signoff_clock_ns"):
+            st.success(f"Sign-off clock (worst corner): {r['signoff_clock_ns']} ns "
+                       f"= {round(1000 / r['signoff_clock_ns'], 1)} MHz")
+    if r.get("critical_paths"):
+        st.markdown("**Worst paths and what to fix**")
+        for i, p in enumerate(r["critical_paths"], 1):
+            with st.expander(f"Path {i}: slack {p['slack_ns']} ns ({p['status']}), {p['stages']} logic cells",
+                             expanded=(i == 1)):
+                st.write(f"From **{p['start']}** to **{p['end']}**")
+                st.write(f"Arrival {p['arrival_ns']} ns, required {p['required_ns']} ns, "
+                         f"slowest cell {p['slowest_cell']}")
+                st.code(p["cells"] or "-", language=None)
+                for h in p["hints"]:
+                    st.markdown(f"- {h}")
 
 if st.session_state.history:
     st.divider()

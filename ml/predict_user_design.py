@@ -5,6 +5,7 @@ Usage:
   python3 ml/predict_user_design.py <file.v> [more.v ...] --clock 5.0
          [--top NAME] [--clk-port NAME] [--delay 0.3] [--corner tt|ss|ff] [--no-plot]
   python3 ml/predict_user_design.py <file.v> --sdc constraints.sdc     (clock + I/O delays from SDC)
+  extra: --all-corners (ss/tt/ff table)   --paths N (worst N paths with fix hints, 0 = off)
 
 Steps: input checks -> Yosys synthesis -> netlist features -> range check
        -> ML prediction (LogReg, RF, XGBoost; saved v4 models, no retraining)
@@ -26,6 +27,11 @@ SWEEP = [round(0.25 * i, 2) for i in range(2, 81)] + [25.0, 30.0, 40.0, 50.0]
 
 
 SDC_OK = {"create_clock", "set_input_delay", "set_output_delay"}
+
+
+OUT_PINS = {"Y", "X", "Q", "Q_N", "COUT", "SUM", "HI", "LO"}
+PATH_LINE = re.compile(r"^\s*(-?[\d.]+)\s+(-?[\d.]+)\s+[\^v]\s+(\S+?)/(\w+)\s+\((sky130_fd_sc_hd__\w+)\)")
+_MODELS = {}
 
 
 class PrestaError(Exception):
@@ -163,8 +169,91 @@ def sta_sweep(nl, top, clk_port, delay, corner, periods, out_delay=None):
     return res
 
 
+def ml_predict(row):
+    """P(violation) from the three saved v4 models (loaded once)."""
+    preds = {}
+    for name in ["LogReg", "RF", "XGBoost"]:
+        if name not in _MODELS:
+            _MODELS[name] = joblib.load(os.path.join(HERE, "models_v4", f"{name}.pkl"))
+        pk = _MODELS[name]
+        preds[name] = float(pk["model"].predict_proba(pd.DataFrame([row])[pk["features"]])[0][1])
+    return preds
+
+
+def parse_paths(text):
+    """Parse OpenSTA 'report_checks' (full format) into a list of path dicts."""
+    paths = []
+    for block in text.split("Startpoint:")[1:]:
+        lines = block.splitlines()
+        start = lines[0].strip()
+        end = next((l.split(":", 1)[1].strip() for l in lines if l.startswith("Endpoint:")), "?")
+        stages, in_ext, arrival, required, slack, status = [], 0.0, None, None, None, None
+        for l in lines:
+            if arrival is None:
+                m = PATH_LINE.match(l)
+                if m and m.group(4) in OUT_PINS and not m.group(5)[17:].startswith(("df", "edf", "sdf")):
+                    stages.append((m.group(5).replace("sky130_fd_sc_hd__", ""), float(m.group(1)), m.group(3)))
+                if "input external delay" in l:
+                    in_ext = float(l.split()[0])
+            if "data arrival time" in l and arrival is None:
+                arrival = float(l.split()[0])
+            if "data required time" in l and required is None:
+                required = float(l.split()[0])
+            m = re.match(r"^\s*(-?[\d.]+)\s+slack \((MET|VIOLATED)\)", l)
+            if m:
+                slack, status = float(m.group(1)), m.group(2)
+                break
+        if arrival is None or slack is None:
+            continue
+        worst = max(stages, key=lambda c: c[1]) if stages else None
+        paths.append(dict(start=start, end=end, stages=len(stages), arrival_ns=arrival, required_ns=required,
+                          slack_ns=slack, status=status, input_delay_ns=in_ext,
+                          slowest_cell=f"{worst[0]} ({worst[2]}) {worst[1]:.3f} ns" if worst else "-",
+                          cells=" > ".join(c[0] for c in stages)))
+    return paths
+
+
+def path_hints(p, logic_depth):
+    """Simple, rule-based fix suggestions for one path."""
+    h = []
+    if p["status"] == "VIOLATED":
+        h.append(f"Needs {-p['slack_ns']:.3f} ns: make the path faster or relax the clock.")
+    if p["stages"] >= 8:
+        h.append(f"Long logic chain ({p['stages']} cells): add a pipeline register in the middle "
+                 "or restructure the logic (e.g. split the adder/multiplier).")
+    if p["status"] == "VIOLATED" and "input port" in p["start"] and p["arrival_ns"] > 0 and p["input_delay_ns"] / p["arrival_ns"] > 0.3:
+        h.append("Starts at an input port and the input delay is a big part of it: register the input, "
+                 "or check set_input_delay.")
+    if p["status"] == "VIOLATED" and "output port" in p["end"]:
+        h.append("Ends at an output port: register the output, or check set_output_delay.")
+    if p["stages"] and p["arrival_ns"] > 0 and p["slowest_cell"] != "-":
+        d = float(p["slowest_cell"].split()[-2])
+        if p["status"] == "VIOLATED" and d / p["arrival_ns"] > 0.3:
+            h.append(f"One slow cell takes {100*d/p['arrival_ns']:.0f}% of the path ({p['slowest_cell']}): "
+                     "high fan-out or weak drive, consider buffering or a stronger cell.")
+    if not h:
+        h.append("Path is fine at this clock.")
+    return h
+
+
+def critical_paths(nl, top, clk_port, delay, out_delay, corner, clock, n=3):
+    lib = os.path.join(lib_dir(), f"sky130_fd_sc_hd__{CORNERS[corner][0]}.lib")
+    cc = f"create_clock -name clk -period {clock}" + (f" [get_ports {clk_port}]" if clk_port else "")
+    tcl = (f"read_liberty {lib}\nread_verilog {nl}\nlink_design {top}\n{cc}\n"
+           f"set_input_delay {delay} -clock clk [all_inputs]\nset_output_delay {out_delay} -clock clk [all_outputs]\n"
+           f"if {{[catch {{report_checks -path_delay max -group_path_count {4 * n} -sort_by_slack -digits 3}}]}} {{\n"
+           f"  if {{[catch {{report_checks -path_delay max -group_count {4 * n} -sort_by_slack -digits 3}}]}} {{\n"
+           f"    report_checks -path_delay max -digits 3\n  }}\n}}\nexit\n")
+    with tempfile.NamedTemporaryFile("w", suffix=".tcl", delete=False) as f:
+        f.write(tcl)
+    r = subprocess.run(["sta", f.name], capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+    setup = [p for p in parse_paths(r.stdout)
+             if "recovery" not in p["end"] and "removal" not in p["end"]]   # keep data (setup) paths only
+    return sorted(setup, key=lambda p: p["slack_ns"])[:n]
+
+
 def run(files, clock=None, top=None, clk_port=None, delay=None, corner="tt", plot=True,
-        sdc=None, out_delay=None):
+        sdc=None, out_delay=None, all_corners=False, paths=3):
     sdc_info = None
     if sdc:
         sdc_info = parse_sdc(sdc)
@@ -195,11 +284,7 @@ def run(files, clock=None, top=None, clk_port=None, delay=None, corner="tt", plo
     out_of_range = [f"{k} = {row[k]:g} (training range {lo:g} to {hi:g})"
                     for k, (lo, hi) in rng.items() if not lo <= row[k] <= hi]
 
-    preds = {}
-    for name in ["LogReg", "RF", "XGBoost"]:
-        pk = joblib.load(os.path.join(HERE, "models_v4", f"{name}.pkl"))
-        prob = float(pk["model"].predict_proba(pd.DataFrame([row])[pk["features"]])[0][1])
-        preds[name] = prob
+    preds = ml_predict(row)
     p_viol = (preds["RF"] + preds["XGBoost"]) / 2           # the two best models
     ml_label = "VIOLATED" if p_viol >= 0.5 else "PASS"
     confidence = round(abs(p_viol - 0.5) * 200, 1)          # 0% = coin flip, 100% = sure
@@ -245,6 +330,29 @@ def run(files, clock=None, top=None, clk_port=None, delay=None, corner="tt", plo
                   sta_slack_ns=sta_slack, sta_result=sta_label,
                   ml_matches_sta=(sta_label == ml_label) if sta_label else None,
                   safe_clock_ns=safe, warnings=warnings, netlist=nl)
+    if paths:
+        try:
+            cp = critical_paths(nl, top, clk_port, delay, out_delay, corner, clock, paths)
+            for p in cp:
+                p["hints"] = path_hints(p, ft["logic_depth"])
+            result["critical_paths"] = cp
+        except subprocess.TimeoutExpired:
+            result["critical_paths"] = []
+    if all_corners:
+        table = []
+        for c, (_, t, v) in CORNERS.items():
+            sw = sweep if c == corner else sta_sweep(nl, top, clk_port, delay, c, sorted(set(SWEEP + [clock])), out_delay)
+            s_c = next((p for p in sorted(sw) if sw[p] >= 0), None)
+            pr = ml_predict(dict(row, temp_c=t, voltage=v))
+            pv_c = (pr["RF"] + pr["XGBoost"]) / 2
+            table.append(dict(corner=c, temp_c=t, voltage=v, ml_prediction="VIOLATED" if pv_c >= 0.5 else "PASS",
+                              p_violation=round(pv_c, 3),
+                              sta_slack_ns=None if sw.get(clock) is None else round(sw[clock], 3),
+                              sta_result=None if sw.get(clock) is None else ("VIOLATED" if sw[clock] < 0 else "PASS"),
+                              safe_clock_ns=s_c, fmax_mhz=round(1000 / s_c, 1) if s_c else None))
+        result["corners"] = table
+        worst = max((r["safe_clock_ns"] or 1e9) for r in table)
+        result["signoff_clock_ns"] = worst if worst < 1e9 else None
     if plot:
         result["plot"] = save_plot(top, corner, sweep, clock, safe)
     return result
@@ -278,9 +386,12 @@ def main():
     ap.add_argument("--top"); ap.add_argument("--clk-port"); ap.add_argument("--delay", type=float)
     ap.add_argument("--corner", default="tt", choices=list(CORNERS)); ap.add_argument("--no-plot", action="store_true")
     ap.add_argument("--json", action="store_true", help="print the result as JSON")
+    ap.add_argument("--all-corners", action="store_true", help="safe clock / Fmax in ss, tt and ff")
+    ap.add_argument("--paths", type=int, default=3, help="worst paths to report with fix hints (0 = off)")
     a = ap.parse_args()
     try:
-        r = run(a.files, a.clock, a.top, a.clk_port, a.delay, a.corner, plot=not a.no_plot, sdc=a.sdc)
+        r = run(a.files, a.clock, a.top, a.clk_port, a.delay, a.corner, plot=not a.no_plot, sdc=a.sdc,
+                all_corners=a.all_corners, paths=a.paths)
     except PrestaError as e:
         print(f"ERROR: {e}"); sys.exit(1)
     except subprocess.TimeoutExpired:
@@ -305,6 +416,23 @@ def main():
         print(f"  Power (ML est.)   : {r['power_mw_ml']} mW  (vectorless, input activity 0.1)")
     for w in r["warnings"]:
         print(f"  ! {w}")
+    if r.get("corners"):
+        print("-" * 52 + "\n  All corners (same clock and I/O delay):")
+        print(f"    {'corner':6s} {'ML':9s} {'STA':9s} {'slack':>7s} {'safe clk':>9s} {'Fmax':>9s}")
+        for c in r["corners"]:
+            fm = f"{c['fmax_mhz']} MHz" if c["fmax_mhz"] else "-"
+            print(f"    {c['corner']:6s} {c['ml_prediction']:9s} {str(c['sta_result']):9s} "
+                  f"{str(c['sta_slack_ns']):>7s} {str(c['safe_clock_ns']) + ' ns':>9s} {fm:>9s}")
+        if r.get("signoff_clock_ns"):
+            print(f"  Sign-off clock (worst corner): {r['signoff_clock_ns']} ns "
+                  f"({round(1000 / r['signoff_clock_ns'], 1)} MHz)")
+    for i, p in enumerate(r.get("critical_paths", []), 1):
+        print("-" * 52 + f"\n  Path {i}: slack {p['slack_ns']} ns ({p['status']}), {p['stages']} cells, "
+              f"arrival {p['arrival_ns']} ns")
+        print(f"    from {p['start']}\n    to   {p['end']}")
+        print(f"    slowest cell: {p['slowest_cell']}")
+        for h in p["hints"]:
+            print(f"    > {h}")
     if r.get("plot"):
         print(f"  Plot              : {r['plot']}")
     print(line)
